@@ -1,168 +1,28 @@
-import json
-import os
-from pathlib import Path
-
-import aiohttp
-import discord
-from discord import app_commands
-from discord.ext import tasks
-from dotenv import load_dotenv
-
-load_dotenv()
-DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
-CHECK_MINUTES = float(os.getenv("CHECK_MINUTES", "5"))
-DATA_FILE = Path(os.getenv("DATA_FILE", "data.json"))
-API_URL = "https://www.googleapis.com/youtube/v3/channels"
-
-
-def load():
-    return json.loads(DATA_FILE.read_text("utf-8")) if DATA_FILE.exists() else []
-
-
-def save():
-    tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(trackers, indent=2, ensure_ascii=False), "utf-8")
-    tmp.replace(DATA_FILE)
-
-
-def milestone(count, step):
-    return count // step * step
-
-
-trackers = load()
-
-
-async def youtube(**params):
-    params.update(part="snippet,statistics", key=YOUTUBE_API_KEY)
-    timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(API_URL, params=params) as r:
-            if r.status != 200:
-                # Don't include the URL: it contains the API key.
-                raise RuntimeError(f"YouTube API error {r.status}")
-            return (await r.json()).get("items", [])
-
-
-async def find_channel(text):
-    text = text.strip().rstrip("/")
-    if "youtube.com/" in text:
-        parts = text.split("youtube.com/", 1)[1].split("?")[0].split("/")
-        text = parts[1] if parts[0] == "channel" and len(parts) > 1 else parts[0]
-    if text.startswith("UC") and len(text) == 24:
-        items = await youtube(id=text)
-    else:
-        items = await youtube(forHandle=text if text.startswith("@") else "@" + text)
-    return items[0] if items else None
-
-
-class Bot(discord.Client):
-    def __init__(self):
-        super().__init__(intents=discord.Intents.default())
-        self.tree = app_commands.CommandTree(self)
-
-    async def setup_hook(self):
-        await self.tree.sync()
-        check.start()
-
-
-bot = Bot()
-
-
-@bot.tree.command(description="Get pinged when a YouTube channel hits subscriber milestones")
-@app_commands.describe(youtube_channel="@handle, channel URL, or channel ID",
-                       every="Notify every N subscribers")
-async def track(interaction: discord.Interaction, youtube_channel: str,
-                every: app_commands.Range[int, 1, 10_000_000] = 100):
-    await interaction.response.defer(ephemeral=True)
-    try:
-        ch = await find_channel(youtube_channel)
-    except Exception as e:
-        return await interaction.followup.send(f"Lookup failed: {e}")
-    if not ch:
-        return await interaction.followup.send("Channel not found.")
-    stats = ch["statistics"]
-    if stats.get("hiddenSubscriberCount"):
-        return await interaction.followup.send("That channel hides its subscriber count.")
-    count = int(stats["subscriberCount"])
-    name = ch["snippet"]["title"]
-    # Send a test message now so permission problems show up immediately.
-    try:
-        await interaction.channel.send(
-            f"📡 Tracking **{name}** ({count:,} subs), alerting every {every:,}.")
-    except (discord.HTTPException, AttributeError):
-        return await interaction.followup.send("I can't post here. Check my permissions.")
-    trackers[:] = [t for t in trackers if not (
-        t["yt"] == ch["id"] and t["user"] == interaction.user.id)]
-    trackers.append({"yt": ch["id"], "name": name, "step": every,
-                     "last": milestone(count, every),
-                     "user": interaction.user.id,
-                     "channel": interaction.channel_id})
-    save()
-    await interaction.followup.send(
-        f"Done. Next alert at {milestone(count, every) + every:,} subs.")
-
-
-@bot.tree.command(name="list", description="Show the channels you're tracking")
-async def list_cmd(interaction: discord.Interaction):
-    lines = [f"• **{t['name']}** every {t['step']:,}, next at {t['last'] + t['step']:,} (`{t['yt']}`)"
-             for t in trackers if t["user"] == interaction.user.id]
-    await interaction.response.send_message(
-        "\n".join(lines)[:2000] or "Nothing tracked yet.", ephemeral=True)
-
-
-@bot.tree.command(description="Stop tracking a YouTube channel")
-@app_commands.describe(youtube_channel="@handle, channel URL, or channel ID")
-async def untrack(interaction: discord.Interaction, youtube_channel: str):
-    await interaction.response.defer(ephemeral=True)
-    try:
-        ch = await find_channel(youtube_channel)
-    except Exception as e:
-        return await interaction.followup.send(f"Lookup failed: {e}")
-    before = len(trackers)
-    if ch:
-        trackers[:] = [t for t in trackers if not (
-            t["yt"] == ch["id"] and t["user"] == interaction.user.id)]
-        save()
-    await interaction.followup.send(
-        "Removed." if len(trackers) < before else "You weren't tracking that.")
-
-
-@tasks.loop(minutes=CHECK_MINUTES)
-async def check():
-    ids = sorted({t["yt"] for t in trackers})
-    for i in range(0, len(ids), 50):  # one API unit covers up to 50 channels
-        try:
-            items = await youtube(id=",".join(ids[i:i + 50]), maxResults=50)
-        except Exception as e:
-            print("Check failed:", type(e).__name__, e)
-            continue
-        counts = {c["id"]: int(c["statistics"]["subscriberCount"]) for c in items
-                  if not c["statistics"].get("hiddenSubscriberCount")}
-        for t in list(trackers):
-            if t["yt"] not in counts:
-                continue
-            count = counts[t["yt"]]
-            reached = milestone(count, t["step"])
-            if reached <= t["last"]:
-                continue
-            try:
-                dest = bot.get_channel(t["channel"]) or await bot.fetch_channel(t["channel"])
-                await dest.send(
-                    f"🎉 <@{t['user']}> **{t['name']}** passed **{reached:,}** subscribers! "
-                    f"(now {count:,})")
-                t["last"] = reached
-                save()
-            except Exception as e:
-                print("Send failed:", e)
-
-
-@check.before_loop
-async def before_check():
-    await bot.wait_until_ready()
-
-
-if __name__ == "__main__":
-    if not DISCORD_TOKEN or not YOUTUBE_API_KEY:
-        raise SystemExit("Set DISCORD_TOKEN and YOUTUBE_API_KEY in .env")
-    bot.run(DISCORD_TOKEN)
+name: Check subscribers
+on:
+  schedule:
+    - cron: "3-59/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: check-subs
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 check.py
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TRACK_CHANNEL: ${{ vars.TRACK_CHANNEL }}
+          TRACK_EVERY: ${{ vars.TRACK_EVERY }}
+          NOTIFY_USER_ID: ${{ vars.NOTIFY_USER_ID }}
+      - name: Save state
+        run: |
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git commit -m "Update state"
+          git push
